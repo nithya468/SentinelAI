@@ -1,0 +1,39 @@
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Environment variables (keep the example template tracked)
+.env
+.env.*
+!.env.example
+
+# Python caches and bytecode
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+build/
+dist/
+
+# Test and tooling caches
+.pytest_cache/
+.coverage
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+
+# Sensitive credentials, keys, and certificates
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+*.secret
+credentials*.json
+*service-account*.json
+secrets/
+
+# OS metadata
+.DS_Store
+Thumbs.db
