@@ -26,6 +26,14 @@ from backend.services.nvd import (
     NVDUpstreamError,
     validate_cve_id,
 )
+from backend.services.persistence import (
+    DatabaseUnavailableError,
+    IntelligencePersistenceService,
+    PersistenceError,
+    parse_calendar_date,
+    parse_utc_datetime,
+    persist_intelligence,
+)
 
 __all__ = [
     "CISAError",
@@ -35,11 +43,13 @@ __all__ = [
     "CISATimeoutError",
     "CISAUpstreamError",
     "CVENotFoundError",
+    "DatabaseUnavailableError",
     "EPSSClient",
     "EPSSError",
     "EPSSRateLimitError",
     "EPSSTimeoutError",
     "EPSSUpstreamError",
+    "IntelligencePersistenceService",
     "IntelligenceService",
     "InvalidCVEIdError",
     "NVDClient",
@@ -47,5 +57,9 @@ __all__ = [
     "NVDRateLimitError",
     "NVDTimeoutError",
     "NVDUpstreamError",
+    "PersistenceError",
+    "parse_calendar_date",
+    "parse_utc_datetime",
+    "persist_intelligence",
     "validate_cve_id",
 ]

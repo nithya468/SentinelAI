@@ -185,3 +185,48 @@ class VulnerabilityIntelligence(BaseModel):
                 f"Overall status '{self.status}' is inconsistent with source statuses {statuses} (expected '{expected}')."
             )
         return self
+
+
+class ErrorResponse(BaseModel):
+    """Safe, structured HTTP error response containing a public detail message."""
+
+    detail: str = Field(
+        description="Safe human-readable error message without internal or credential details.",
+    )
+
+
+class IntelligenceRefreshResponse(BaseModel):
+    """Typed response returned by ``POST /intelligence/{cve_id}/refresh``."""
+
+    cve_id: str = Field(
+        description="Normalized CVE identifier (e.g., CVE-2021-44228).",
+    )
+    status: OverallIntelligenceStatus = Field(
+        description="Overall intelligence retrieval status (complete, partial, or unavailable).",
+    )
+    persisted: Literal[True] = Field(
+        description=(
+            "Always true for this response model because it is returned only after "
+            "the database transaction has successfully committed. For "
+            "status='unavailable', true indicates the unavailable snapshot was saved."
+        ),
+    )
+    snapshot_id: int = Field(
+        gt=0,
+        description="Positive generated primary key ID of the persisted intelligence_snapshots record.",
+    )
+    intelligence: VulnerabilityIntelligence = Field(
+        description="Complete normalized multi-source VulnerabilityIntelligence payload.",
+    )
+
+    @model_validator(mode="after")
+    def validate_matches_intelligence(self) -> "IntelligenceRefreshResponse":
+        if self.cve_id != self.intelligence.cve_id:
+            raise ValueError(
+                f"Top-level cve_id '{self.cve_id}' does not match intelligence.cve_id '{self.intelligence.cve_id}'."
+            )
+        if self.status != self.intelligence.status:
+            raise ValueError(
+                f"Top-level status '{self.status}' does not match intelligence.status '{self.intelligence.status}'."
+            )
+        return self

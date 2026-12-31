@@ -3,6 +3,8 @@
 from backend.models.epss import EPSSLookupResult, EPSSRecord
 from backend.models.intelligence import (
     EPSSSourceResult,
+    ErrorResponse,
+    IntelligenceRefreshResponse,
     KevSourceResult,
     LookupSourceStatus,
     NVDSourceResult,
@@ -30,6 +32,8 @@ __all__ = [
     "EPSSLookupResult",
     "EPSSRecord",
     "EPSSSourceResult",
+    "ErrorResponse",
+    "IntelligenceRefreshResponse",
     "KevSourceResult",
     "LookupSourceStatus",
     "NVDSourceResult",

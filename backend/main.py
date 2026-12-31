@@ -2,11 +2,17 @@
 
 import logging
 
-from fastapi import Depends, FastAPI, HTTPException, status
+from fastapi import Depends, FastAPI, HTTPException, Request, status
 from fastapi.responses import JSONResponse
+from sqlalchemy.orm import Session
 
+from backend.database.session import DatabaseConfigError, get_db
 from backend.models.epss import EPSSLookupResult
-from backend.models.intelligence import VulnerabilityIntelligence
+from backend.models.intelligence import (
+    ErrorResponse,
+    IntelligenceRefreshResponse,
+    VulnerabilityIntelligence,
+)
 from backend.models.kev import CisaKevLookupResult
 from backend.models.vulnerability import Vulnerability
 from backend.services.cisa import (
@@ -29,6 +35,12 @@ from backend.services.nvd import (
     NVDRateLimitError,
     NVDTimeoutError,
     NVDUpstreamError,
+    validate_cve_id,
+)
+from backend.services.persistence import (
+    DatabaseUnavailableError,
+    IntelligencePersistenceService,
+    PersistenceError,
 )
 
 logger = logging.getLogger(__name__)
@@ -47,6 +59,20 @@ _intelligence_service = IntelligenceService(
     cisa_client=_cisa_client,
     epss_client=_epss_client,
 )
+_persistence_service = IntelligencePersistenceService()
+
+
+@app.exception_handler(DatabaseConfigError)
+def handle_database_config_error(
+    _request: Request,
+    exc: DatabaseConfigError,
+) -> JSONResponse:
+    """Return a safe 503 response when database configuration is missing or invalid."""
+    logger.warning("Database configuration error encountered (%s).", type(exc).__name__)
+    return JSONResponse(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        content={"detail": "Database service is not configured or unavailable."},
+    )
 
 
 def get_nvd_client() -> NVDClient:
@@ -81,6 +107,22 @@ def get_intelligence_service(
         cisa_client=cisa_client,
         epss_client=epss_client,
     )
+
+
+def get_persistence_service() -> IntelligencePersistenceService:
+    """Return the shared IntelligencePersistenceService instance."""
+    return _persistence_service
+
+
+def get_validated_cve_id(cve_id: str) -> str:
+    """Validate and normalize a CVE ID path parameter before upstream or DB calls."""
+    try:
+        return validate_cve_id(cve_id)
+    except InvalidCVEIdError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid CVE ID format. Expected CVE-YYYY-NNNN (e.g., CVE-2021-44228).",
+        ) from exc
 
 
 @app.get("/")
@@ -233,3 +275,88 @@ def get_vulnerability_intelligence(
         )
 
     return intelligence
+
+
+@app.post(
+    "/intelligence/{cve_id}/refresh",
+    response_model=IntelligenceRefreshResponse,
+    summary="Fetch and persist combined vulnerability intelligence",
+    description=(
+        "Validates the CVE ID, retrieves combined intelligence from NIST NVD, "
+        "CISA KEV, and FIRST EPSS (reusing existing in-memory caches and rate "
+        "limiting — this endpoint does **not** necessarily bypass upstream "
+        "caches), and persists the result atomically to PostgreSQL.\n\n"
+        "**Security note:** This write endpoint is intended for local "
+        "development and must be protected with authentication, authorization, "
+        "and rate limiting before public deployment."
+    ),
+    responses={
+        400: {
+            "model": ErrorResponse,
+            "description": "Invalid CVE ID format (no external requests or database writes).",
+        },
+        500: {
+            "model": ErrorResponse,
+            "description": "Unexpected persistence failure (safe generic message).",
+        },
+        503: {
+            "description": (
+                "Either all upstream intelligence sources were unavailable (with the "
+                "unavailable snapshot successfully persisted), or the database is not "
+                "configured / temporarily unavailable."
+            ),
+            "content": {
+                "application/json": {
+                    "schema": {
+                        "oneOf": [
+                            {"$ref": "#/components/schemas/IntelligenceRefreshResponse"},
+                            {"$ref": "#/components/schemas/ErrorResponse"},
+                        ]
+                    }
+                }
+            },
+        },
+    },
+)
+def refresh_vulnerability_intelligence(
+    validated_cve_id: str = Depends(get_validated_cve_id),
+    intelligence_service: IntelligenceService = Depends(get_intelligence_service),
+    persistence_service: IntelligencePersistenceService = Depends(get_persistence_service),
+    db: Session = Depends(get_db),
+) -> IntelligenceRefreshResponse | JSONResponse:
+    """Retrieve combined intelligence and persist it atomically to PostgreSQL."""
+    intelligence = intelligence_service.get_intelligence(validated_cve_id)
+
+    try:
+        snapshot = persistence_service.persist_intelligence(db, intelligence)
+    except DatabaseUnavailableError:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Database service is temporarily unavailable.",
+        ) from None
+    except PersistenceError:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Unable to persist vulnerability intelligence data.",
+        ) from None
+
+    payload = IntelligenceRefreshResponse(
+        cve_id=intelligence.cve_id,
+        status=intelligence.status,
+        persisted=True,
+        snapshot_id=snapshot.id,
+        intelligence=intelligence,
+    )
+
+    if intelligence.status == "unavailable":
+        logger.warning(
+            "All upstream sources unavailable for %s; unavailable snapshot %s persisted.",
+            intelligence.cve_id,
+            snapshot.id,
+        )
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content=payload.model_dump(mode="json"),
+        )
+
+    return payload

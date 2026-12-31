@@ -112,7 +112,14 @@ Once running, the API is available at:
 | `GET` | `/vulnerabilities/{cve_id}` | Fetches and normalizes a single CVE from NIST NVD |
 | `GET` | `/kev/{cve_id}` | Checks whether a CVE is listed in the CISA KEV catalog |
 | `GET` | `/epss/{cve_id}` | Retrieves the EPSS probability and percentile from FIRST |
-| `GET` | `/intelligence/{cve_id}` | Combines NVD, CISA KEV, and FIRST EPSS intelligence concurrently |
+| `GET` | `/intelligence/{cve_id}` | Combines NVD, CISA KEV, and FIRST EPSS intelligence concurrently (read-only; no database writes) |
+| `POST` | `/intelligence/{cve_id}/refresh` | Retrieves combined intelligence and persists it atomically to PostgreSQL |
+
+> **Note on `POST /intelligence/{cve_id}/refresh`:**
+> - **Cache behavior:** This endpoint reuses SentinelAI's existing `IntelligenceService` caches and rate-limiting rules; it does **not** necessarily bypass upstream in-memory caches.
+> - **Development-only write endpoint:** Authentication, authorization, and API-level rate limiting are **required** before exposing this write endpoint publicly.
+> - **Response model (`IntelligenceRefreshResponse`):** Returns `cve_id`, `status`, `persisted` (`true` only after commit succeeds), `snapshot_id`, and the full `intelligence` payload. When all upstream sources are unavailable but persistence succeeds, it returns HTTP `503` with `persisted: true` and the saved `snapshot_id`.
+> - **Database errors:** Returns HTTP `503` when `DATABASE_URL` is missing/invalid or PostgreSQL is unreachable, and HTTP `500` with a safe generic message for other persistence errors (never exposing credentials or SQL parameters).
 
 ### Example Request: NVD (`GET /vulnerabilities/{cve_id}`)
 
@@ -210,7 +217,7 @@ Invoke-RestMethod -Uri "http://127.0.0.1:8000/kev/CVE-2021-44228"
 }
 ```
 
-> **Note on CISA Remediation Deadlines & KEV Membership:**  
+> **Note on CISA Remediation Deadlines & KEV Membership:**
 > `due_date` values in the CISA KEV catalog come from CISA Binding Operational Directive (BOD) 22-01 and apply to relevant U.S. federal civilian executive branch agencies — they are **not** automatically legal or compliance deadlines for every SentinelAI user. Additionally, `is_in_kev: false` only means the CVE is not currently listed in the CISA KEV catalog; it does not prove that a vulnerability is safe or has never been exploited. Likewise, `"Unknown"` or `null` in `known_ransomware_campaign_use` does not mean ransomware has not been involved.
 
 ### Example Request: FIRST EPSS (`GET /epss/{cve_id}`)
@@ -249,9 +256,9 @@ Invoke-RestMethod -Uri "http://127.0.0.1:8000/epss/CVE-2021-44228"
 }
 ```
 
-> **Interpreting EPSS Scores:**  
-> - **EPSS Probability (`epss_score`) vs. Percentile (`percentile`):** `epss_score` (0.0 to 1.0) is the estimated probability that the CVE will be exploited in the wild within the **next 30 days**. `percentile` (0.0 to 1.0) ranks how high that probability is compared to all other scored CVEs (for example, `0.95` means the CVE scores higher than 95% of scored CVEs).  
-> - **Not a Guarantee:** EPSS estimates near-term exploitation probability and does **not** guarantee that exploitation will or will not occur.  
+> **Interpreting EPSS Scores:**
+> - **EPSS Probability (`epss_score`) vs. Percentile (`percentile`):** `epss_score` (0.0 to 1.0) is the estimated probability that the CVE will be exploited in the wild within the **next 30 days**. `percentile` (0.0 to 1.0) ranks how high that probability is compared to all other scored CVEs (for example, `0.95` means the CVE scores higher than 95% of scored CVEs).
+> - **Not a Guarantee:** EPSS estimates near-term exploitation probability and does **not** guarantee that exploitation will or will not occur.
 > - **Missing Data Is Not Zero Risk:** When `has_score` is `false`, `epss_score`, `percentile`, and `score_date` are `null`. Missing EPSS data never implies a `0.0` exploitation probability.
 
 ### Example Request: Combined Intelligence (`GET /intelligence/{cve_id}`)
@@ -371,6 +378,14 @@ Invoke-RestMethod -Uri "http://127.0.0.1:8000/intelligence/CVE-2021-44228"
 - **CISA KEV Catalog TTL Cache:** The full CISA KEV catalog is downloaded, validated (`count` consistency, non-empty catalog, unique CVE IDs, typed entries), indexed by normalized CVE ID for fast lookups, and cached in memory with a 1-hour (`3600s`) TTL. A thread lock prevents redundant simultaneous downloads across concurrent requests, returned records are deep-copied to prevent cache mutation, and failed or malformed refreshes never overwrite a valid cached catalog. Once the cache TTL expires, if a refresh fails, SentinelAI raises an upstream error (`429`/`502`/`504`) rather than silently serving expired cached data or returning a false `is_in_kev=false` result.
 - **FIRST EPSS Bounded LRU Cache & Pacing:** Up to 128 EPSS lookup results are cached in memory per process with a 1-hour (`3600s`) TTL. Per-CVE in-flight locking rechecks the cache after acquiring the lock so concurrent cache-miss requests for the same CVE do not trigger redundant simultaneous outbound requests while preserving request pacing. Returned results are deep-copied to prevent cache mutation, failed or malformed responses are never cached, expired entries are never served silently when a refresh fails, and outbound requests use conservative pacing (`1.0s` spacing by default) with no aggressive retries.
 
+## Database & Migration Security (PostgreSQL / Supabase)
+
+SentinelAI accesses PostgreSQL exclusively through its FastAPI backend — direct frontend/client access via Supabase's PostgREST roles is not used.
+
+- **Application tables & sequences (`67188f8b7a53`):** The initial Alembic migration enables Row Level Security (RLS) with no permissive policies on `public.vulnerabilities`, `public.kev_records`, `public.epss_history`, and `public.intelligence_snapshots`, and revokes privileges on those tables and their auto-incrementing sequences (`epss_history_id_seq`, `intelligence_snapshots_id_seq`) from `PUBLIC` and (when present) Supabase's `anon` and `authenticated` roles.
+- **Migration tracking table (`b6b744194e75`):** Because Alembic creates `public.alembic_version` automatically outside the migration's table definitions, Supabase's default schema grants can initially expose it to `anon` and `authenticated`. A dedicated follow-up revision (`b6b744194e75`, revising `67188f8b7a53`) idempotently enables RLS on `public.alembic_version` and revokes all privileges from `PUBLIC`, `anon`, and `authenticated` (checking `pg_roles` first so the migration stays compatible with non-Supabase PostgreSQL). The database owner retains full access to manage migrations.
+- **Downgrade safety:** Downgrading `b6b744194e75` is intentionally a no-op so it never re-enables insecure client privileges or disables RLS on `public.alembic_version`.
+
 ## Running Tests
 
 All automated tests use mocked HTTP responses and do **not** make live external network calls.
@@ -390,7 +405,7 @@ Run the complete test suite using the existing virtual environment:
 
 ## Data Source Attribution
 
-- **NIST NVD:** Vulnerability metadata is retrieved from the **NIST National Vulnerability Database (NVD) API v2.0** (`https://services.nvd.nist.gov/rest/json/cves/2.0`).  
+- **NIST NVD:** Vulnerability metadata is retrieved from the **NIST National Vulnerability Database (NVD) API v2.0** (`https://services.nvd.nist.gov/rest/json/cves/2.0`).
   This product uses data from the NVD API but is not endorsed or certified by the NVD.
 - **CISA KEV:** Known Exploited Vulnerabilities data is retrieved from the public **CISA Known Exploited Vulnerabilities Catalog** (`https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json`).
 - **FIRST EPSS:** Exploit Prediction Scoring System data is retrieved from the public **FIRST EPSS API** (`https://api.first.org/data/v1/epss`).
